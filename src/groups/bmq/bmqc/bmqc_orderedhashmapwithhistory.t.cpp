@@ -368,6 +368,48 @@ static void test7_gcThenInsert()
     setup(obj, 1, timeout);
 }
 
+static void test8_insertAtGcPosition()
+{
+    // ------------------------------------------------------------------------
+    // INSERT AT GC POSITION
+    //
+    // Concerns:
+    //   Inserting a key which is in the history, and which is the one 'gc'
+    //   resumes from, does not invalidate the 'gc' position.
+    //
+    // Plan:
+    //   Insert and erase two elements, so that both are in the history.
+    //   Call 'gc' before their timeout, so that it stops at the first one.
+    //   Insert the first key again.
+    //   Call 'gc' after the timeout and check that it removes the second one.
+    //
+    // Testing:
+    //   insert, erase, gc
+    // ------------------------------------------------------------------------
+
+    bmqtst::TestHelper::printTestName("INSERT_AT_GC_POSITION");
+
+    const int       timeout = 10;
+    ObjectUnderTest obj(timeout, bmqtst::TestHelperUtil::allocator());
+
+    obj.insert(bsl::make_pair(0, 0), 1);
+    obj.insert(bsl::make_pair(1, 1), 1);
+    obj.erase(obj.find(0));
+    obj.erase(obj.find(1));
+    BMQTST_ASSERT_EQ(obj.historySize(), 2U);
+
+    obj.gc(2);
+    BMQTST_ASSERT_EQ(obj.historySize(), 2U);
+
+    obj.insert(bsl::make_pair(0, 0), 3);
+    BMQTST_ASSERT_EQ(obj.historySize(), 1U);
+
+    obj.gc(12);
+    BMQTST_ASSERT_EQ(obj.historySize(), 0U);
+    BMQTST_ASSERT(!obj.isInHistory(1));
+    BMQTST_ASSERT(obj.find(0) != obj.end());
+}
+
 static void testN1_insertPerformance()
 // ------------------------------------------------------------------------
 // INSERT PERFORMANCE
@@ -587,6 +629,7 @@ int main(int argc, char* argv[])
 
     switch (guard.testCase()) {
     case 0:
+    case 8: test8_insertAtGcPosition(); break;
     case 7: test7_gcThenInsert(); break;
     case 6: test6_eraseThenGc(); break;
     case 5: test5_insertAfterEnd(); break;

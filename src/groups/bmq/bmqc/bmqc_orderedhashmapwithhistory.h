@@ -688,6 +688,9 @@ OrderedHashMapWithHistory<KEY, VALUE, HASH, VALUE_TYPE>::insert(
         if (!it->d_isLive) {
             // This is previously erase key that still exists in history.
             // Erase and reinsert.
+            if (d_gcIt == it) {
+                ++d_gcIt;
+            }
             d_impl.erase(it);
             --d_historySize;
 
