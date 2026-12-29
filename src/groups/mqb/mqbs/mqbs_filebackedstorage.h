@@ -227,6 +227,15 @@ class FileBackedStorage BSLS_KEYWORD_FINAL : public ReplicatedStorage {
     // PRIVATE MANIPULATORS
     void purgeCommon(const mqbu::StorageKey& appKey, bool asPrimary);
 
+    /// Erase the entry at the specified `it` from `d_handles`.  Keep its GUID
+    /// in the history only if the specified `hasReceipt` is true: a message
+    /// removed without the Receipt gets NACKed, so a subsequent PUT with the
+    /// same GUID is not a duplicate.  Use the specified `now`, if not zero, to
+    /// skip the history if the deduplication time has passed.
+    void eraseHandles(RecordHandleMapIter it,
+                      bool                hasReceipt,
+                      bsls::Types::Int64  now = 0);
+
     /// Clear the state created by 'selectForAutoConfirming'.
     void removeAutoConfirmHandles();
 

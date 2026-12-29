@@ -44,6 +44,7 @@
 #include <bsl_algorithm.h>
 #include <bsl_cstring.h>
 #include <bsl_iostream.h>
+#include <bsl_limits.h>
 #include <bsl_utility.h>
 #include <bsla_annotations.h>
 #include <bslma_allocator.h>
@@ -97,6 +98,22 @@ void FileBackedStorage::purgeCommon(const mqbu::StorageKey& appKey,
     }
     else {
         d_virtualStorageCatalog.removeAll(appKey, asPrimary);
+    }
+}
+
+void FileBackedStorage::eraseHandles(RecordHandleMapIter it,
+                                     bool                hasReceipt,
+                                     bsls::Types::Int64  now)
+{
+    if (!hasReceipt) {
+        // No history past the deduplication time
+        d_handles.erase(it, bsl::numeric_limits<bsls::Types::Int64>::max());
+    }
+    else if (now) {
+        d_handles.erase(it, now);
+    }
+    else {
+        d_handles.erase(it);
     }
 }
 
@@ -555,12 +572,14 @@ FileBackedStorage::releaseRef(const bmqt::MessageGUID& guid, bool asPrimary)
             // refCount is zero).  So we just delete records associated with
             // the guid from the underlying (this) storage.
 
+            const bool hasReceipt = handles[0].hasReceipt();
+
             for (unsigned int i = 0; i < handles.size(); ++i) {
                 d_store_p->removeRecordRaw(handles[i]);
             }
 
             d_capacityMeter.remove(1, msgLen);
-            d_handles.erase(it);
+            eraseHandles(it, hasReceipt);
 
             d_virtualStorageCatalog.stats()
                 ->onEvent<
@@ -872,12 +891,14 @@ int FileBackedStorage::gcExpiredMessages(const bdlt::Datetime& currentTimeUtc,
         // Delete all items pointed by all handles for this GUID (i.e., delete
         // message from the underlying storage).
 
+        const bool hasReceipt = handle.hasReceipt();
+
         for (unsigned int i = 0; i < handles.size(); ++i) {
             d_store_p->removeRecordRaw(handles[i]);
         }
 
         d_capacityMeter.remove(1, msgLen);
-        d_handles.erase(cit, now);
+        eraseHandles(cit, hasReceipt, now);
         ++numMsgsDeleted;
     }
 

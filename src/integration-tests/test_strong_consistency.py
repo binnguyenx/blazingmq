@@ -293,12 +293,15 @@ class TestStrongConsistency:
             # Verify that message is now delivered.
             assert self.consumer.wait_push_event()
 
-    def _post_and_retransmit(self, cluster: Cluster, uri: str, stack, breaker):
+    def _post_and_retransmit(
+        self, cluster: Cluster, uri: str, stack, breaker, while_disconnected=None
+    ):
         """
         Open the specified `uri` through a TCP relay to the primary, break all
         replicas with the specified `breaker`, post one message and make the
-        producer retransmit it by dropping its connection.  Return the
-        producer.
+        producer retransmit it by dropping its connection.  If the optionally
+        specified `while_disconnected` is given, call it before letting the
+        producer reconnect.  Return the producer.
         """
         leader = cluster.last_known_leader
         assert leader
@@ -318,11 +321,10 @@ class TestStrongConsistency:
 
         relay.kill()
         assert producer.wait_connection_lost()
+        if while_disconnected:
+            while_disconnected()
         cluster.start_tcp_relay(leader.config, port=relay_port)
         assert producer.wait_state_restored()
-
-        # The same GUID is sent again, on a new queue handle.
-        assert leader.outputs_substr("Duplicate PUT message queue", 10)
 
         return producer
 
@@ -339,6 +341,11 @@ class TestStrongConsistency:
 
         with contextlib.ExitStack() as stack:
             producer = self._post_and_retransmit(multi_node, uri, stack, Suspender)
+
+            # The same GUID is sent again, on a new queue handle.
+            assert multi_node.last_known_leader.outputs_substr(
+                "Duplicate PUT message queue", 10
+            )
 
             # No replica has the message
             assert not producer.outputs_regex(r"MESSAGE.*ACK", 3)
@@ -367,6 +374,7 @@ class TestStrongConsistency:
         # their socket buffers later.
         with contextlib.ExitStack() as stack:
             self._post_and_retransmit(multi_node, uri, stack, Killer)
+            assert old_leader.outputs_substr("Duplicate PUT message queue", 10)
 
             old_leader.check_exit_code = False
             old_leader.kill()
@@ -382,3 +390,44 @@ class TestStrongConsistency:
 
         self.consumer.open(uri, flags=["read"], succeed=True)
         assert wait_until(lambda: len(self.consumer.list(uri, block=True)) == 1, 60)
+
+    # Do not disconnect the suspended replicas
+    @tweak.broker.app_config.network_interfaces.heartbeats.cluster_peer(0)
+    @tweak.domain.message_ttl(20)
+    def test_retransmit_expired_unreceipted(
+        self,
+        multi_node: Cluster,
+        sc_domain_urls: tc.DomainUrls,
+    ):
+        """
+        If a message expires before it is replicated while its producer is
+        disconnected, the producer does not get the NACK and sends the message
+        again.  The broker no longer has the message, so it must store it
+        again, and not ACK it as a duplicate.
+        """
+        uri = sc_domain_urls.uri_priority
+        leader = multi_node.last_known_leader
+        assert leader
+
+        consumer = leader.create_client("leader_consumer")
+        consumer.open(uri, flags=["read"], succeed=True)
+
+        def wait_expired():
+            # TTL is 20 seconds, and expired messages are removed every 5
+            assert leader.outputs_regex(
+                r"garbage-collected \[1\] messages due to TTL expiration", 40
+            )
+
+        with contextlib.ExitStack() as stack:
+            producer = self._post_and_retransmit(
+                multi_node, uri, stack, Suspender, wait_expired
+            )
+
+            # No replica has the message
+            assert not producer.outputs_regex(r"MESSAGE.*ACK", 3)
+
+        assert producer.capture(r"ACK #0: \[ type = ACK status = SUCCESS", 25)
+
+        # An ACKed message must be delivered
+        assert consumer.wait_push_event()
+        assert wait_until(lambda: len(consumer.list(uri, block=True)) == 1, 10)

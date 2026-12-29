@@ -295,6 +295,7 @@ class MockDataStore : public mqbs::DataStore {
         // Needed for FileBackedStorage::gcExpiredMessages
         insertRc.first->second.d_arrivalTimestamp =
             attributes->arrivalTimestamp();
+        insertRc.first->second.d_hasReceipt = attributes->hasReceipt();
 
         *iter = insertRc.first;
 
@@ -585,7 +586,8 @@ struct Tester {
 
   public:
     // CREATORS
-    explicit Tester(bslma::Allocator* allocator = 0)
+    explicit Tester(bslma::Allocator* allocator           = 0,
+                    int               deduplicationTimeMs = 0)
     : d_allocator_p(bslma::Default::allocator(allocator))
     , d_mockCluster(d_allocator_p)
     , d_mockDomain(&d_mockCluster, d_allocator_p)
@@ -599,7 +601,7 @@ struct Tester {
         d_mockQueue._setQueueEngine(&d_mockQueueEngine);
 
         mqbconfm::Domain domainCfg(d_allocator_p);
-        domainCfg.deduplicationTimeMs() = 0;  // No history
+        domainCfg.deduplicationTimeMs() = deduplicationTimeMs;
         domainCfg.messageTtl()          = k_INT64_MAX;
 
         bmqu::MemOutStream errDescription(d_allocator_p);
@@ -1932,6 +1934,97 @@ BMQTST_TEST(garbageCollect)
     // No messages left
     BMQTST_ASSERT_EQ(storage.numMessages(mqbu::StorageKey::k_NULL_KEY), 0);
     BMQTST_ASSERT_EQ(storage.numBytes(mqbu::StorageKey::k_NULL_KEY), 0);
+}
+
+BMQTST_TEST(put_afterRemoval)
+// ------------------------------------------------------------------------
+// PUT - AFTER REMOVAL
+//
+// Concerns:
+//   - If a message is removed before it has the Receipt, it gets NACKed.  A
+//     PUT with the same GUID must be stored as a new message, and must not
+//     be reported as a duplicate.
+//   - If a message is removed after it has the Receipt, a PUT with the same
+//     GUID is a duplicate.
+//
+// Plan:
+//   For a message with and without the Receipt, remove it by TTL expiration
+//   and by purging its only App, then 'put' the same GUID.
+//
+// Testing:
+//   gcExpiredMessages(...)
+//   releaseRef(...)
+//   put(...)
+// ------------------------------------------------------------------------
+{
+    bmqtst::TestHelper::printTestName("Put - After Removal");
+
+    const int k_TTL                   = 20;
+    const int k_DEDUPLICATION_TIME_MS = 300000;
+
+    for (int i = 0; i < 4; ++i) {
+        const bool hasReceipt = i & 1;
+        const bool isPurge    = i & 2;
+
+        PVV("hasReceipt: " << hasReceipt << ", isPurge: " << isPurge);
+
+        Tester tester(bmqtst::TestHelperUtil::allocator(),
+                      k_DEDUPLICATION_TIME_MS);
+        tester.configure(k_DEFAULT_MSG,
+                         k_DEFAULT_BYTES,
+                         k_MSG_WATERMARK_RATIO,
+                         k_BYTE_WATERMARK_RATIO,
+                         k_TTL);
+
+        mqbs::ReplicatedStorage& storage = tester.storage();
+        bmqu::MemOutStream errDescription(bmqtst::TestHelperUtil::allocator());
+        BMQTST_ASSERT_EQ(
+            storage.addVirtualStorage(errDescription, k_APP_ID1, k_APP_KEY1),
+            0);
+
+        const bsl::shared_ptr<bdlbb::Blob> appData =
+            tester.allocateBlob("abcd", 4);
+        bmqt::MessageGUID guid;
+        mqbu::MessageGUIDUtil::generateGUID(&guid);
+
+        const mqbi::StorageMessageAttributes attributes(
+            1,  // arrivalTimestamp
+            1,  // refCount
+            static_cast<unsigned int>(appData->length()),
+            bmqp::MessagePropertiesInfo::makeNoSchema(),
+            bmqt::CompressionAlgorithmType::e_NONE,
+            hasReceipt,
+            0,  // queueHandle
+            0,  // crc32c
+            bmqu::Time::highResolutionTimer());
+
+        mqbi::StorageMessageAttributes original(attributes);
+        BMQTST_ASSERT_EQ_D(i,
+                           storage.put(&original, guid, appData, appData),
+                           mqbi::StorageResult::e_SUCCESS);
+
+        if (isPurge) {
+            BMQTST_ASSERT_EQ_D(i,
+                               storage.removeAll(k_APP_KEY1),
+                               mqbi::StorageResult::e_SUCCESS);
+        }
+        else {
+            BMQTST_ASSERT_EQ_D(i,
+                               storage.gcExpiredMessages(bdlt::Datetime(),
+                                                         2 + k_TTL),
+                               1);
+        }
+        BMQTST_ASSERT_EQ_D(i, storage.numMessages(k_NULL_KEY), 0);
+
+        mqbi::StorageMessageAttributes resent(attributes);
+        BMQTST_ASSERT_EQ_D(i,
+                           storage.put(&resent, guid, appData, appData),
+                           hasReceipt ? mqbi::StorageResult::e_DUPLICATE
+                                      : mqbi::StorageResult::e_SUCCESS);
+        BMQTST_ASSERT_EQ_D(i,
+                           storage.numMessages(k_NULL_KEY),
+                           hasReceipt ? 0 : 1);
+    }
 }
 
 BMQTST_TEST_F(Test, addQueueOpRecordHandle)
